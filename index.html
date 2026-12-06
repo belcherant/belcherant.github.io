@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anthony Belcher — Computer Science Student</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav>
+        <a class="brand" href="index.html">Anthony Belcher</a>
+        <div class="links">
+          <a href="#projects">Projects</a>
+          <a href="#skills">Skills</a>
+          <a href="https://github.com/belcherant">GitHub</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section>
+      <h1>Anthony Belcher</h1>
+      <p class="lead">
+        Computer Science student at California State University, Sacramento, focusing on systems programming, concurrency, and network protocols. I like building software where correctness, performance, and failure modes actually matter.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="#projects">Read Case Studies</a>
+        <a class="btn" href="https://github.com/belcherant">GitHub Profile</a>
+      </div>
+    </section>
+
+    <section id="projects">
+      <h2>Featured Engineering Projects</h2>
+
+      <article class="card">
+        <h3><a href="projects/reliable-udp-sender.html">Reliable UDP File Sender (Java)</a></h3>
+        <p class="meta">Java 21 • UDP sockets • Jacobson/Karels RTO • Fast retransmit • Slow start / congestion avoidance</p>
+        <p>
+          A sender that moves a file reliably over UDP through a proxy that drops, delays, and reorders packets. I implemented the transport state machine: cumulative ACK handling, one retransmission timer, adaptive timeouts with Karn's rule, fast retransmit, and window growth.
+        </p>
+        <p>
+          <a href="projects/reliable-udp-sender.html">Read the technical case study →</a> |
+          <a href="https://github.com/belcherant/reliable-udp-sender">View source on GitHub →</a>
+        </p>
+      </article>
+
+      <article class="card">
+        <h3><a href="projects/edge-policy-engine.html">Edge API Security Policy Engine (Java)</a></h3>
+        <p class="meta">Java • Token-bucket rate limiting • Object-level authorization (BOLA) • Allowlist validation</p>
+        <p>
+          A policy engine that allows or denies each API request through three ordered checks: a per-IP token bucket, authentication with ownership checks, and strict schema validation. Anything it does not recognize is denied.
+        </p>
+        <p>
+          <a href="projects/edge-policy-engine.html">Read the technical case study →</a> |
+          <a href="https://github.com/belcherant/edge-policy-engine">View source on GitHub →</a>
+        </p>
+      </article>
+    </section>
+
+    <section id="skills">
+      <h2>Technical Background</h2>
+      <ul>
+        <li><strong>Languages:</strong> Java 21 (single-file source programs and javac builds), Bash for test scripts</li>
+        <li><strong>Systems &amp; Networking:</strong> UDP sockets, reliable transport (cumulative ACKs, RTO estimation, fast retransmit, congestion control), multithreaded code with a shared lock, token-bucket rate limiting, API authorization</li>
+        <li><strong>Tooling:</strong> Linux, Git, Make, javac with <code>-Xlint:all -Werror</code></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      © 2026 Anthony Belcher • <a href="https://github.com/belcherant">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>
