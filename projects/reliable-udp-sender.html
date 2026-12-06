@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reliable UDP File Sender — Anthony Belcher</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav>
+        <a class="brand" href="../index.html">Anthony Belcher</a>
+        <div class="links">
+          <a href="../index.html#projects">Projects</a>
+          <a href="https://github.com/belcherant">GitHub</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <h1>Reliable UDP File Sender</h1>
+    <p class="meta">Java 21 • UDP sockets • Jacobson/Karels RTO • Karn's rule • Fast retransmit • Slow start / congestion avoidance</p>
+    <p><a href="https://github.com/belcherant/reliable-udp-sender">View source on GitHub →</a></p>
+
+    <h2>Problem and boundary</h2>
+    <p>UDP gives no delivery guarantee: datagrams can be lost, delayed, or reordered. The goal of this networks project was to build the sending half of a reliable file transfer on top of it. The sender splits a file into 1000-byte segments, sends them as <code>DATA</code> messages, and must get every byte to a receiver that checks the result against an MD5 sum. The traffic goes through a proxy that can drop, delay, jitter, reorder, and bandwidth-limit packets, so the sender has to recover from loss and avoid flooding a slow path.</p>
+    <p>The sender has to decide how many segments may be in flight, when to resend, and how long to wait before resending. Getting those decisions wrong either stalls the transfer or wastes the network.</p>
+    <p><strong>What I implemented:</strong> the transport state machine in <code>sender.java</code>: <code>sendStep</code>, <code>fillWindow</code>, <code>handleAck</code>, <code>handleAdvancingAck</code>, <code>handleDuplicateAck</code>, <code>handleTimeout</code>, <code>applyAckCredits</code>, and <code>updateRtt</code>.</p>
+    <p><strong>What was provided:</strong> everything around those methods: argument parsing, segment preparation, the ACK-reader thread, socket I/O helpers, and log formats in <code>sender.java</code>, plus <code>receiver.java</code>, <code>proxy.java</code>, and <code>test-transfer.sh</code>. The repo includes the provided files so it builds and runs from a fresh clone, and the README lists which is which.</p>
+
+    <h2>Architecture and tradeoffs</h2>
+    <p>Two threads share the protocol state. The main thread calls <code>sendStep</code> at most every 10 ms to fill the window and check the timer. A second thread blocks on the socket, with a 100 ms receive timeout, and calls <code>handleAck</code> for each ACK. One lock guards <code>base</code>, <code>nextSeqNum</code>, <code>cwnd</code>, <code>ssthresh</code>, the timer, and the RTT estimates, and every handler runs with it held. The skeleton also keeps the sleep outside the lock. I picked up one rule from that: each event handler updates window, timer, and RTT state as one step, so the two threads never see a half-updated state.</p>
+
+    <h3>The window and the single timer</h3>
+    <p>New segments may be sent only while <code>nextSeqNum &lt; base + min(cwnd, maxWindow)</code>. There is one timer, for the oldest unacknowledged segment, like TCP's. It starts only when the number of segments in flight goes from zero to non-zero, restarts when an ACK advances <code>base</code> and data is still outstanding, and stops when everything is acknowledged.</p>
+    <p><strong>Tradeoff:</strong> one timer is simple and cheap, but when it fires the sender resends everything outstanding, in order (go-back-N). That is correct but can resend segments that arrived. The traces below show this cost.</p>
+
+    <h3>Classifying ACKs</h3>
+    <p>ACKs are cumulative. An ACK <code>n</code> with <code>base &le; n &lt; nextSeqNum</code> advances the window to <code>n + 1</code>. An ACK equal to <code>base - 1</code> while data is outstanding is a duplicate. Anything else is stale or impossible and is ignored, so a late or corrupted ACK cannot move the window backward or past data that was never sent.</p>
+
+    <h3>Round-trip time and the timeout</h3>
+    <p>An RTT sample is taken from an advancing ACK only if the acknowledged segment was never retransmitted (Karn's rule). After a retransmission, an ACK cannot say which copy it answers, so the sample would be ambiguous. Valid samples feed the Jacobson/Karels estimator: the first sample sets the estimate to the sample and the deviation to half of it. After that, the deviation is updated with <code>BETA = 0.25</code> against the old estimate, then the estimate with <code>ALPHA = 0.125</code>. The timeout is the estimate plus four deviations, clamped to 100 ms to 60 s. On a timeout the RTO doubles (capped), and a later valid sample recomputes it from the estimates, which ends the backoff.</p>
+
+    <h3>Congestion window</h3>
+    <ul>
+      <li><strong>Slow start:</strong> <code>cwnd</code> grows by one segment per newly acknowledged segment while <code>cwnd &lt; ssthresh</code>.</li>
+      <li><strong>Congestion avoidance:</strong> each newly acknowledged segment adds one credit, and when the credits reach <code>cwnd</code> the window grows by one. That gives one segment of growth per window of ACKs, and it keeps <code>cwnd</code> in whole segments with no floating-point drift.</li>
+      <li><strong>Fast retransmit:</strong> on exactly the third duplicate ACK for a given <code>base</code>, halve the window (<code>ssthresh = max(cwnd/2, 2)</code>) and resend only <code>base</code>. A guard stops this from firing again for the same <code>base</code>. There is no window inflation afterward, which is simpler than full TCP Reno.</li>
+      <li><strong>Timeout:</strong> <code>ssthresh = max(cwnd/2, 2)</code> and <code>cwnd = 1</code>.</li>
+    </ul>
+
+    <h2>Verification and debugging</h2>
+    <p>I tested with the provided script, which starts a receiver and a proxy, runs the sender, and compares the received file byte for byte with the original. I ran four configurations (seed 260919, 15 ms delay unless noted):</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>Run</th><th>Segments</th><th>Retransmissions</th><th>Dup ACKs</th><th>Timeouts</th><th>Result</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Empty file</td><td>0</td><td>0</td><td>0</td><td>0</td><td>bytes match</td></tr>
+          <tr><td>8 KB, no loss</td><td>8</td><td>0</td><td>0</td><td>0</td><td>bytes match</td></tr>
+          <tr><td>8 KB, segment 1 dropped once</td><td>8</td><td>2</td><td>1</td><td>1</td><td>bytes match</td></tr>
+          <tr><td>48 KB, 5% data loss and 5% ACK loss</td><td>48</td><td>8</td><td>7</td><td>1</td><td>bytes match</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Two things the traces showed me, both from the logs and not from the spec:</p>
+    <ul>
+      <li><strong>A small window cannot trigger fast retransmit.</strong> In the dropped-segment run the window was only 2 when segment 1 was lost, so segment 2 produced a single duplicate ACK. Three are needed, so recovery waited out the full 153 ms timeout. Fast retransmit only helps once the window is big enough to generate three duplicates.</li>
+      <li><strong>Go-back-N wastes work after a second loss.</strong> In the lossy run, fast retransmit repaired segment 40 after three duplicate ACKs. Segment 41 had also been lost, with no later duplicates to signal it, so the timer expired and the sender resent all seven outstanding segments (41 to 47), probably including some that had arrived. The RTO was sitting at its 100 ms floor, and <code>ssthresh</code> dropped to 2.</li>
+    </ul>
+    <p>Edge cases the code handles on purpose: stale or impossible ACKs are ignored; duplicates count only when data is outstanding and the ACK equals <code>base - 1</code>; fast retransmit fires at most once per <code>base</code>; retransmitted segments never produce RTT samples; and the RTO stays within its bounds. I tested only with the provided proxy and script, and I did not write separate unit tests for the estimator.</p>
+
+    <h2>Evidence</h2>
+    <p>Excerpt of the sender log from the 48 KB lossy run: fast retransmit repairs segment 40, then a timeout resends the seven segments behind it.</p>
+<pre><code>DUP_ACK ack=39 count=3
+FAST_RETRANSMIT seq=40
+CWND cwnd=4 ssthresh=4 phase=congestion_avoidance
+RESEND seq=40 reason=fast_retransmit
+DUP_ACK ack=39 count=4
+DUP_ACK ack=39 count=5
+DUP_ACK ack=39 count=6
+DUP_ACK ack=39 count=7
+ACK ack=40
+TIMEOUT base=41 resending=7 rto_before=100.000 rto_after=200.000
+CWND cwnd=1 ssthresh=2 phase=slow_start
+RESEND seq=41 reason=timeout
+...
+STATS segments_sent=48 retransmissions=8 dup_acks=7 timeouts=1 final_cwnd=4 avg_rtt=33.740 total_time=561.715
+PASS: received bytes match long.bin</code></pre>
+    <p>The dropped-segment run, showing the first RTT sample set the timeout (153 ms) and the timeout fire:</p>
+<pre><code>ACK ack=0 rtt=51.013
+RTT sample=51.013 estimated=51.013 deviation=25.506 timeout=153.038
+CWND cwnd=2 ssthresh=64 phase=slow_start
+SEND seq=1 size=1000
+SEND seq=2 size=1000
+DUP_ACK ack=0 count=1
+TIMEOUT base=1 resending=2 rto_before=153.038 rto_after=306.075
+CWND cwnd=1 ssthresh=2 phase=slow_start</code></pre>
+    <p>The full sample output is in the <a href="https://github.com/belcherant/reliable-udp-sender/blob/main/sample-output.txt">repo</a>.</p>
+
+    <h2>What I would improve next</h2>
+    <ul>
+      <li><strong>Selective retransmission.</strong> Resending only the segments the receiver is missing would avoid the go-back-N waste seen in the lossy run. It needs the receiver to report more than a cumulative ACK.</li>
+      <li><strong>Fast recovery.</strong> Keeping the window open with inflation while waiting for the retransmitted segment would help when losses cluster.</li>
+      <li><strong>Unit tests for the estimator and window logic.</strong> The state machine could be tested with scripted ACK sequences, without sockets, to check the arithmetic directly.</li>
+    </ul>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      © 2026 Anthony Belcher • <a href="../index.html">Home</a> • <a href="https://github.com/belcherant">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>
