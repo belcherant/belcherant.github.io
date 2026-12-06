@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edge API Security Policy Engine — Anthony Belcher</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav>
+        <a class="brand" href="../index.html">Anthony Belcher</a>
+        <div class="links">
+          <a href="../index.html#projects">Projects</a>
+          <a href="https://github.com/belcherant">GitHub</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <h1>Edge API Security Policy Engine</h1>
+    <p class="meta">Java • Token-bucket rate limiting • Object-level authorization (BOLA) • Allowlist validation</p>
+    <p><a href="https://github.com/belcherant/edge-policy-engine">View source on GitHub →</a></p>
+
+    <h2>Problem and boundary</h2>
+    <p>An API edge sees every request before the backend does, so it is the place to reject abuse cheaply. This project is the decision logic for such an edge. For each request in a trace (timestamp, client IP, token, method, path, body), the engine returns allow or deny with an HTTP status and a reason. It has to stop request floods from one IP, stop one user from reading or changing another user's objects (broken object-level authorization, or BOLA), and reject malformed input.</p>
+    <p><strong>What I implemented:</strong> <code>EdgePolicy.java</code>: <code>allowRateLimit</code>, <code>checkAuthAndBola</code>, <code>validateSchema</code>, and <code>evaluate</code>, which combines them.</p>
+    <p><strong>What was provided:</strong> <code>Main.java</code> (the trace driver and the <code>Request</code>/<code>Decision</code> types), the <code>Makefile</code>, and the five trace files in <code>test_tr/</code>. The repo includes them so it builds and runs from a fresh clone, and the README says which is which.</p>
+
+    <h2>Architecture and tradeoffs</h2>
+    <p><code>evaluate</code> runs three checks in a fixed order and stops at the first failure: rate limit (429), then authentication and ownership (401 or 403), then schema (400). Only a request that passes all three is allowed.</p>
+
+    <h3>Rate limiting: a lazily refilled token bucket per IP</h3>
+    <p>Each IP gets a bucket that starts full. There is no timer thread. On every request the bucket is refilled for the time elapsed since the last request, <code>tokens = min(capacity, tokens + elapsed &times; rate)</code>, and then one token is consumed if at least one is available. The elapsed time is clamped at zero so an out-of-order timestamp cannot take tokens away. Buckets are independent per IP, so one noisy client cannot use up another's budget.</p>
+
+    <h3>Why the rate limit runs first</h3>
+    <p>The rate limiter is the cheapest check and does not depend on anything in the request body, so it goes first to protect the more expensive checks behind it. The cost is visible in <code>mixed.trace</code>: an attacker's first two requests fail authorization and schema but still consume tokens, so the third is stopped at the limiter. The downside is that denied requests still spend tokens, and users behind one shared IP share one bucket.</p>
+
+    <h3>Authentication and BOLA: identity, then route, then ownership</h3>
+    <ul>
+      <li><strong>Identity:</strong> a missing token, the placeholder <code>-</code>, or an unknown token is 401.</li>
+      <li><strong>Route shape:</strong> the path must be <code>/users/&lt;id&gt;...</code> or <code>/orders/&lt;id&gt;...</code> with a non-empty id. Splitting with a limit of -1 keeps trailing empty segments, so <code>/users/</code> is rejected as an unknown route. Anything else is 403 <code>UNKNOWN_ROUTE</code>.</li>
+      <li><strong>Ownership:</strong> allowed only if the caller's role is admin or the caller's user id equals the id in the path. Otherwise 403 <code>BOLA_FORBIDDEN</code>.</li>
+    </ul>
+    <p>The order matters. Unauthenticated callers learn nothing about which routes exist, and every uncertain case fails closed.</p>
+
+    <h3>Schema validation: a positive allowlist</h3>
+    <p>Instead of listing bad inputs, the validator accepts only exact known-good shapes. A <code>GET</code> must have no body. A <code>POST</code> is accepted only on <code>/orders/...</code>, with a body of exactly <code>item=&lt;1 to 32 characters from A-Z a-z 0-9 _ -&gt;;amount=&lt;digits, 1 to 10000&gt;</code>. Unknown keys, duplicate keys, empty values, trailing separators, and non-digit amounts are all rejected, and so is every other method (a <code>DELETE</code>, for example). The amount is checked as digits before it is parsed, so signs and non-numeric text never reach <code>Integer.parseInt</code>.</p>
+
+    <h2>Verification and debugging</h2>
+    <p>The project compiles with <code>-Xlint:all -Werror</code>, and I ran all five provided traces with <code>make test</code>. I checked each result against what the trace's own comments say it should do:</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>Trace</th><th>What it exercises</th><th>Observed</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>clean</code></td><td>Normal traffic, including an admin reading another user's profile</td><td>5 allowed, 0 denied</td></tr>
+          <tr><td><code>ratelimit</code></td><td>Burst of 5 from one IP with capacity 3, a second IP, and a refill after 1.1 s</td><td>First 3 allowed, next 2 get 429, other IP unaffected, refilled request allowed</td></tr>
+          <tr><td><code>bola</code></td><td>Missing or unknown token, cross-user access, unknown route, admin access</td><td>2 allowed, 5 denied (two 401, three 403)</td></tr>
+          <tr><td><code>schema</code></td><td>Disallowed characters in <code>item</code>, negative and non-numeric amounts, an unknown extra key, a <code>DELETE</code>, and a <code>GET</code> with a body</td><td>1 valid order allowed, the other 6 denied with 400</td></tr>
+          <tr><td><code>mixed</code></td><td>Attacker IP sending bad requests, then a legitimate user</td><td>BOLA, then schema, then 429 for the attacker; legitimate user allowed</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>These traces are the only tests I ran. I did not write additional edge-case tests. The provided traces never send timestamps that go backward, amounts above 10000, duplicate keys, or empty values, so the clamp on elapsed time and those validator rules are handled in the code but not exercised by the traces.</p>
+
+    <h2>Evidence</h2>
+    <p>Output from <code>test_tr/mixed.trace</code>, with bucket capacity 2. The first two denials come from the authorization and schema checks. The third request from the same IP never reaches them:</p>
+<pre><code>DENY req=0 ip=10.0.0.9 method=GET path=/users/bob/profile status=403 reason=BOLA_FORBIDDEN
+DENY req=1 ip=10.0.0.9 method=POST path=/orders/alice status=400 reason=SCHEMA_INVALID
+DENY req=2 ip=10.0.0.9 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+ALLOW req=3 ip=10.0.0.2 user=bob method=POST path=/orders/bob status=200
+STATS total=4 allowed=1 denied=3 rate_limited=1 auth_denied=1 schema_denied=1</code></pre>
+    <p>Output from <code>test_tr/ratelimit.trace</code>, with bucket capacity 3 and refill of 1 token per second:</p>
+<pre><code>ALLOW req=0 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+ALLOW req=1 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+ALLOW req=2 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+DENY req=3 ip=10.0.0.1 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+DENY req=4 ip=10.0.0.1 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+ALLOW req=5 ip=10.0.0.2 user=bob method=GET path=/users/bob/profile status=200
+ALLOW req=6 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+STATS total=7 allowed=5 denied=2 rate_limited=2 auth_denied=0 schema_denied=0</code></pre>
+    <p>All five traces are in the <a href="https://github.com/belcherant/edge-policy-engine/blob/main/sample-output.txt">repo</a>.</p>
+
+    <h2>What I would improve next</h2>
+    <ul>
+      <li><strong>Evict idle buckets.</strong> The per-IP map only grows, so a flood of distinct addresses could exhaust memory.</li>
+      <li><strong>Make shared-IP behavior configurable.</strong> Charging the bucket per authenticated user, after the identity check, would stop one user on a shared IP from starving the others, at the cost of making the cheap check less cheap.</li>
+      <li><strong>Make it thread-safe and add tests.</strong> The maps are plain <code>HashMap</code>s, which is fine for a sequential trace but not for concurrent requests. A unit-test suite for the edge cases above would also make the checks safer to change.</li>
+    </ul>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      © 2026 Anthony Belcher • <a href="../index.html">Home</a> • <a href="https://github.com/belcherant">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>
